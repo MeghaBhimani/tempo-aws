@@ -11,8 +11,8 @@ import boto3
 import bcrypt
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key, Attr
-from flask import Flask, request, jsonify
-from flask_cors import CORS
+from flask import Flask, request, jsonify, session
+from werkzeug.exceptions import HTTPException
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO)
@@ -20,14 +20,20 @@ log = logging.getLogger(__name__)
 
 # ── App setup ─────────────────────────────────────────────────────────────────
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET", "tempo")
 
-CORS(app, origins="*")
+SECRET = os.environ.get("FLASK_SECRET")
+if not SECRET:
+    raise RuntimeError("FLASK_SECRET is not set. Refusing to start with a guessable key.")
+app.secret_key = SECRET
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,     # JavaScript cannot read the cookie
+    SESSION_COOKIE_SAMESITE="Lax",    # not sent on cross-site POSTs
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "false") == "true",  # true once on HTTPS
+)
 
 # ── AWS config ────────────────────────────────────────────────────────────────
 REGION     = os.environ.get("AWS_REGION", "us-east-1")
 S3_BUCKET  = os.environ.get("S3_BUCKET", "")
-API_ORIGIN = os.environ.get("API_ORIGIN", "")   # e.g. http://ec2-54-92-222-201.compute-1.amazonaws.com
 
 dynamodb  = boto3.resource("dynamodb", region_name=REGION)
 login_tbl = dynamodb.Table("Login")
@@ -40,6 +46,16 @@ EMAIL_RE = re.compile(r'^[^@]+@[^@]+\.[^@]+$')
 def valid_email(email: str) -> bool:
     return bool(EMAIL_RE.match(email))
 
+# ── Auth helper ───────────────────────────────────────────────────────────────
+def login_required(fn):
+    """Reject the request unless the signed session cookie names a user."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if "email" not in session:
+            return jsonify({"error": "Not logged in"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
 # ── Image URL helper ──────────────────────────────────────────────────────────
 def _image_url(raw_url: str) -> str:
     """Rewrite S3 bucket URLs through the backend proxy so they work from any frontend origin."""
@@ -47,8 +63,7 @@ def _image_url(raw_url: str) -> str:
         return ""
     if S3_BUCKET and f"{S3_BUCKET}.s3." in raw_url and "/artwork/" in raw_url:
         key = "artwork/" + raw_url.split("/artwork/", 1)[1]
-        base = API_ORIGIN.rstrip("/") if API_ORIGIN else ""
-        return f"{base}/api/image?key={key}"
+        return f"/api/image?key={key}"
     return raw_url
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -78,15 +93,20 @@ def api_login():
         return jsonify({"error": "Email or password is invalid"}), 401
 
     stored_pw = user.get("password", "")
+
     try:
         password_ok = bcrypt.checkpw(password.encode("utf-8"), stored_pw.encode("utf-8"))
-    except Exception:
-        password_ok = (stored_pw == password)   # legacy plaintext fallback
+    except ValueError:
+        password_ok = False   # not a bcrypt hash then reject and never compare plain text
 
     if not password_ok:
         return jsonify({"error": "Email or password is invalid"}), 401
 
+    session.clear()
+    session["email"] = email
+    session["user_name"] = user.get("user_name", email)
     return jsonify({"success": True, "email": email, "user_name": user.get("user_name", email)}), 200
+    
 
 
 @app.route("/api/register", methods=["POST"])
@@ -125,7 +145,13 @@ def api_register():
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
+    session.clear()
     return jsonify({"success": True}), 200
+
+@app.route("/api/me", methods=["GET"])
+@login_required
+def api_me():
+    return jsonify({"email": session["email"], "user_name": session["user_name"]}), 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -215,8 +241,9 @@ def query_music():
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/subscriptions", methods=["GET"])
+@login_required
 def get_subscriptions():
-    email = request.args.get("email", "").strip()
+    email = session["email"]  # from the signed cookie, not from request
     if not email:
         return jsonify({"error": "email required"}), 400
     try:
@@ -232,9 +259,10 @@ def get_subscriptions():
 
 
 @app.route("/api/subscribe", methods=["POST"])
+@login_required
 def subscribe():
     data      = request.get_json() or {}
-    email     = data.get("email",     "").strip()
+    email     = session["email"]
     artist    = data.get("artist",    "").strip()
     title     = data.get("title",     "").strip()
     album     = data.get("album",     "").strip()
@@ -263,9 +291,10 @@ def subscribe():
 
 
 @app.route("/api/unsubscribe", methods=["DELETE"])
+@login_required
 def unsubscribe():
     data        = request.get_json() or {}
-    email       = data.get("email", "").strip()
+    email       = session["email"]
     title       = data.get("title", "").strip()
     album       = data.get("album", "").strip()
     title_album = f"{title}#{album}"
@@ -320,6 +349,8 @@ def health():
 
 @app.errorhandler(Exception)
 def handle_exception(e):
+    if isinstance(e, HTTPException):          
+        return jsonify({"error": e.description}), e.code
     log.error("Unhandled exception: %s", traceback.format_exc())
     return jsonify({"error": "Internal server error"}), 500
 
@@ -333,4 +364,4 @@ def method_not_allowed(e):
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

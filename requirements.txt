@@ -1,5 +1,4 @@
 flask
-flask-cors
 boto3
 bcrypt
 python-dotenv
