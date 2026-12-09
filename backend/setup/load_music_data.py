@@ -1,13 +1,11 @@
 """
 load_music_data.py
-Downloads album artwork from iTunes, uploads to a private S3 bucket,
-and stores the public S3 URL in DynamoDB.
-
-The S3 bucket has a bucket policy that allows public GET on artwork/* objects,
-so images can be served directly without presigned URLs or CloudFront.
+Downloads album artwork from iTunes, uploads it to a private S3 bucket,
+and stores the S3 object URL in DynamoDB. The bucket is not public:
+the app streams images to the browser through /api/image.
 
 Usage:
-    python scripts/load_music_data.py
+    python backend/setup/load_music_data.py
 
 Required environment variables (.env):
     AWS_REGION=us-east-1
@@ -75,7 +73,7 @@ def s3_key_for(artist: str, album: str) -> str:
 
 def upload_artwork(itunes_url: str, s3_key: str) -> str:
     """
-    Upload artwork to S3 and return the public S3 URL.
+    Upload artwork to S3 and return its S3 object URL.
     Skips upload if object already exists (idempotent).
     """
     if not itunes_url:
