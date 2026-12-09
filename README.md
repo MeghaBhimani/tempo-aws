@@ -8,19 +8,21 @@ A full-stack music subscription app built on AWS. Users can register, search a m
 - Music search by artist, title, album, or year
 - Subscribe and unsubscribe to tracks
 - Album artwork stored in private S3 bucket, served via Flask image proxy
-- Stateless REST API — auth via sessionStorage (no server-side sessions)
-- CORS enabled for all origins (development setting, see Known Limitations)
+- Login with a signed server-side session cookie: users can only see and change their own subscriptions
+- Frontend and API served from one address, so no CORS is needed
+- Automated API tests (pytest + moto), no AWS account needed to run them
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|------------|
-| Backend | Python 3.11, Flask, gunicorn |
+| Backend | Python 3.12, Flask, gunicorn, nginx |
 | Database | AWS DynamoDB (Login, Music, Subscription tables) |
-| Storage | AWS S3 — static frontend + private artwork bucket |
+| Storage | AWS S3 - private artwork bucket |
 | Image serving | Flask `/api/image` proxy (avoids presigned URLs) |
-| Auth | sessionStorage + bcrypt password hashing |
+| Auth | Signed session cookie + bcrypt password hashing |
 | Deployment | EC2 / ECS Fargate / Lambda + API Gateway |
+| Testing | pytest, moto (fake DynamoDB) |
 
 ## Project Structure
 
@@ -28,13 +30,17 @@ A full-stack music subscription app built on AWS. Users can register, search a m
 tempo-aws/
 ├── app.py                 # Flask REST API
 ├── Dockerfile             # Container definition for ECS deployment
-├── requirements.txt
+├── requirements.txt       # Pinned app dependencies
+├── requirements-dev.txt   # Test dependencies (pytest, moto)
 ├── .env.example           # Environment variable template
 ├── frontend/
 │   ├── login.html
 │   ├── register.html
 │   └── main.html
-└── backend/
+├── tests/
+│   ├── conftest.py        # Fake DynamoDB tables for each test
+│   └── test_app.py        # API and security tests
+└── backend/setup/
     ├── LoginCreateTable.java
     ├── MusicCreateTable.java
     ├── SubscriptionCreateTable.java
@@ -45,10 +51,10 @@ tempo-aws/
 
 | Variable | Description |
 |----------|-------------|
-| `FLASK_SECRET` | Flask secret key |
+| `FLASK_SECRET` | **Required.** Signs the session cookie. The app refuses to start without it |
 | `S3_BUCKET` | S3 bucket name for artwork (private) |
-| `API_ORIGIN` | Public URL of the API (EC2, ALB, or API Gateway) |
 | `AWS_REGION` | AWS region (default: us-east-1) |
+| `COOKIE_SECURE` | `true` once the site uses HTTPS (default: `false`) |
 
 ```bash
 cp .env.example .env
@@ -57,44 +63,52 @@ cp .env.example .env
 
 ## Setup
 
-**Prerequisites:** Python 3.11+, AWS CLI configured, DynamoDB tables created.
+**Prerequisites:** Python 3.12+, AWS CLI configured, DynamoDB tables created.
 
 ```bash
 # Install dependencies
 pip install -r requirements.txt
 
+# Run the tests (fake DynamoDB, no AWS account needed)
+pip install -r requirements-dev.txt
+pytest -q
+
 # Load music catalogue (fetches from iTunes, uploads artwork to S3)
-python backend/load_music_data.py
+python backend/setup/load_music_data.py
 
 # Run locally
-gunicorn -w 2 -b 0.0.0.0:5000 app:app
+gunicorn -w 2 -b 127.0.0.1:5000 app:app
 ```
 
 ## API Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/api/register` | Create account |
-| POST | `/api/login` | Login |
-| GET | `/api/query` | Search music (title, artist, year, album) |
-| GET | `/api/subscriptions?email=` | Get user subscriptions |
-| POST | `/api/subscribe` | Subscribe to a track |
-| DELETE | `/api/unsubscribe` | Unsubscribe from a track |
-| GET | `/api/image?key=artwork/...` | Proxy S3 artwork image |
-| GET | `/health` | Health check |
+| Method | Path | Login needed | Description |
+|--------|------|:---:|-------------|
+| POST | `/api/register` | | Create account |
+| POST | `/api/login` | | Log in and start a session |
+| POST | `/api/logout` | | End the session |
+| GET | `/api/me` | ✓ | Who is logged in |
+| GET | `/api/query` | | Search music (title, artist, year, album) |
+| GET | `/api/subscriptions` | ✓ | The logged-in user's subscriptions |
+| POST | `/api/subscribe` | ✓ | Subscribe to a track |
+| DELETE | `/api/unsubscribe` | ✓ | Unsubscribe from a track |
+| GET | `/api/image?key=artwork/...` | | Proxy S3 artwork image |
+| GET | `/health` | | Health check |
 
 ## Deployment
 
 Three deployment options — all use the same Flask app and DynamoDB tables.
 
 ### EC2
-Run Flask directly on an EC2 instance with gunicorn. Set environment variables in `.env`.
+Run gunicorn behind nginx on an EC2 instance. nginx serves the frontend files and forwards `/api` and `/health` to gunicorn, so everything is on one address.
 
 ### ECS Fargate
 Build Docker image → push to ECR → create ECS cluster and service → attach Application Load Balancer.
+Older approach. The current login uses a session cookie, which needs the frontend and API on one address (or HTTPS with extra cookie settings).
 
 ### Lambda + API Gateway
 Package app with `aws-wsgi` → upload ZIP to Lambda → create HTTP API in API Gateway → set payload format to 1.0.
+Older approach. The current login uses a session cookie, which needs the frontend and API on one address (or HTTPS with extra cookie settings).
 
 ## Database Design
 
@@ -147,37 +161,44 @@ Subscription data is denormalised — all display fields are stored at write tim
 ## Architecture
 
 ```
-Browser (S3 static website)
-        │
-        │  HTTP
-        ▼
-┌───────────────────┐
-│  EC2 / ALB+ECS /  │   ← three interchangeable deployment targets
-│  API Gateway+Lambda│
-└────────┬──────────┘
-         │
-    ┌────┴─────┐
-    │  Flask   │
-    │  app.py  │
-    └────┬─────┘
-         │
-   ┌─────┴──────┐
-   │  DynamoDB  │   Login · Music · Subscription
-   └────────────┘
-         │
-   ┌─────┴──────┐
-   │  S3 bucket │   tempo-artist-bucket (private)
-   │  artwork/  │   served via /api/image proxy
-   └────────────┘
+Browser
+   │  HTTP, one address
+   ▼
+┌──────────────────────────────┐
+│  nginx                       │  serves frontend/ (HTML)
+│    │  /api and /health       │
+│    ▼                         │
+│  gunicorn → Flask (app.py)   │  EC2 (current); ECS and Lambda were earlier versions
+└───────┬──────────────┬───────┘
+        │              │
+        ▼              ▼
+┌──────────────┐ ┌──────────────────┐
+│  DynamoDB    │ │  S3 (private)    │
+│  Login       │ │  artwork/        │
+│  Music       │ │  streamed through│
+│  Subscription│ │  /api/image      │
+└──────────────┘ └──────────────────┘
 ```
 
-All three deployment targets run the same `app.py` with no code changes. The only difference is how the process is started (gunicorn, ECS task, or Lambda handler) and where environment variables are injected.
+All deployment targets run the same `app.py`. The session-cookie login works best when the frontend and API share one address, which is how the EC2 setup with nginx works.
+
+## Security Fixes (December 2026)
+
+An earlier version passed the user's email from the browser with every request,
+and the API trusted it. Anyone could read, add or delete another user's
+subscriptions by changing that email. Fixed by:
+
+- Storing the logged-in user in a signed session cookie; subscription routes
+  now take the email from the session, never from the request
+- Removing a fallback that accepted plain-text passwords
+- Refusing to start without `FLASK_SECRET` (it used to default to a guessable value)
+- No longer copying `.env` into the Docker image
+- Adding automated tests: 7 of the 11 fail on the old version, all pass now
 
 ## Known Limitations
 
-- **CORS is open to all origins** (`origins="*"`). This was kept for simplicity while the
-  frontend and API are on different domains. In production, restrict it to the frontend's
-  domain.
+- **HTTP only for now.** Once HTTPS is added, set `COOKIE_SECURE=true`.
+- **One server.** No load balancer or second instance yet.
   
 ## Why Flask Image Proxy?
 

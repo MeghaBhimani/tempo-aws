@@ -218,3 +218,7 @@ __marimo__/
 .streamlit/secrets.toml
 .env
 .DS_Store
+
+# Editors and OS
+.idea/
+.DS_Store

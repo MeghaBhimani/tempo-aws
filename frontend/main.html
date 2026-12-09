@@ -499,12 +499,22 @@
     let currentEmail    = sessionStorage.getItem("email");
     let currentUserName = sessionStorage.getItem("user_name");
 
-    // Auth guard — trust sessionStorage
-    if (!currentEmail) {
-      window.location.href = "login.html";
-    } else {
-      document.getElementById("sidebarUser").textContent = currentUserName || currentEmail;
+    // Auth guard — ask the server, don't trust sessionStorage
+    async function checkSession() {
+      try {
+        const r = await fetch(`${API_BASE}/api/me`);
+        if (!r.ok) throw new Error("not logged in");
+        const me = await r.json();
+        currentEmail = me.email;
+        currentUserName = me.user_name;
+        document.getElementById("sidebarUser").textContent = currentUserName || currentEmail;
+      } catch (_) {
+        sessionStorage.clear();
+        window.location.replace("login.html");
+      }
     }
+    checkSession();
+    window.addEventListener("pageshow", checkSession);   // back button after logout
 
     // ── Subscriptions set (for subscribe button state) ────────
     let subscribedKeys = new Set();
@@ -534,7 +544,7 @@
         await fetch(`${API_BASE}/api/logout`, { method: "POST" });
       } catch (_) {}
       sessionStorage.clear();
-      window.location.href = "login.html";
+      window.location.replace("login.html");
     }
 
     // ── Search ────────────────────────────────────────────────
